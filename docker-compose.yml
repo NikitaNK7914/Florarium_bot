@@ -1,0 +1,13 @@
+services:
+  florarium-bot:
+    build: .
+    container_name: florarium-bot
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+    volumes:
+      - ./data:/app/data
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: "0.5"
