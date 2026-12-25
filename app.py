@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import hmac
+import html
 import io
 import ipaddress
 import json
@@ -35,6 +37,8 @@ log = logging.getLogger("florarium")
 # ================= КОНФИГ ИЗ ENV (.env не попадает в GitHub) =================
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 DEVICE_TOKEN = os.environ["DEVICE_TOKEN"].strip()
+# Если API_HMAC_KEY не задан отдельно, используется уже существующий DEVICE_TOKEN из .env
+API_HMAC_KEY = (os.environ.get("API_HMAC_KEY") or DEVICE_TOKEN).strip().encode("utf-8")
 ALLOWED_TG_USERS = {
     int(x.strip()) for x in os.environ.get("ALLOWED_TG_USERS", "").split(",") if x.strip()
 }
@@ -43,6 +47,12 @@ TRUST_PROXY = os.environ.get("TRUST_PROXY", "false").lower() == "true"
 HTTP_HOST = os.environ.get("HTTP_HOST", "0.0.0.0")
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "8080"))
 DATA_FILE = Path(os.environ.get("DATA_FILE", "/app/data/state.json"))
+
+AUTH_MAX_SKEW_SEC = 180   # Допустимый рассинхрон часов ESP32 и VPS (±3 мин)
+NONCE_TTL_SEC = 400       # Время хранения использованных nonce против replay
+NONCE_MAX_ITEMS = 2048    # Лимит кеша nonce (защита памяти)
+HEX16_RE = re.compile(r"^[0-9a-f]{16,32}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 DAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 MODES_RU = {0: "Авто", 1: "Вкл", 2: "Выкл"}
@@ -115,21 +125,21 @@ def load_state() -> dict:
 def save_state() -> None:
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = DATA_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(app_state, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(DATA_FILE)
 
 
 def refresh_allowed_nets() -> None:
     global allowed_nets_parsed
-    allowed_nets_parsed = compile_nets(state.get("allowed_nets", []))
+    allowed_nets_parsed = compile_nets(app_state.get("allowed_nets", []))
 
 
 def bump_config() -> None:
-    state["cfg_ver"] = int(state["cfg_ver"]) + 1
+    app_state["cfg_ver"] = int(app_state["cfg_ver"]) + 1
     save_state()
 
 
-state = load_state()
+app_state = load_state()
 allowed_nets_parsed: list = []
 refresh_allowed_nets()
 save_state()
@@ -147,13 +157,13 @@ device_status = {
     "ip": "",
 }
 
-# Последний запрос с ВАЛИДНЫМ DEVICE_TOKEN, но с нового IP вне белого списка
 last_rejected_esp = {
     "ip": "",
     "ts": 0.0,
     "notified_ts": 0.0,
 }
 
+seen_nonces: dict[str, float] = {}
 photo_jobs: dict[int, dict] = {}
 next_job_id = 1
 
@@ -189,15 +199,108 @@ def assemble_jpeg(bands: list[bytes], w: int, h: int, rotate_deg: int, swap_byte
     return out.getvalue()
 
 
+# ================= HMAC-SHA256 АУТЕНТИФИКАЦИЯ (АНТИ-MITM + АНТИ-REPLAY) =================
+def prune_nonces(now: float) -> None:
+    expired = [k for k, ts in seen_nonces.items() if now - ts > NONCE_TTL_SEC]
+    for k in expired:
+        seen_nonces.pop(k, None)
+    if len(seen_nonces) >= NONCE_MAX_ITEMS:
+        oldest = sorted(seen_nonces.items(), key=lambda kv: kv[1])[: len(seen_nonces) - NONCE_MAX_ITEMS // 2]
+        for k, _ in oldest:
+            seen_nonces.pop(k, None)
+
+
+def compute_request_sig(method: str, raw_path: str, ts_str: str, nonce: str, body: bytes) -> str:
+    mac = hmac.new(API_HMAC_KEY, digestmod=hashlib.sha256)
+    mac.update(b"REQ\n")
+    mac.update(method.encode("ascii"))
+    mac.update(b"\n")
+    mac.update(raw_path.encode("ascii", errors="strict"))
+    mac.update(b"\n")
+    mac.update(ts_str.encode("ascii"))
+    mac.update(b"\n")
+    mac.update(nonce.encode("ascii"))
+    mac.update(b"\n")
+    mac.update(body)
+    return mac.hexdigest()
+
+
+def compute_response_sig(ts_str: str, nonce: str, body: bytes) -> str:
+    mac = hmac.new(API_HMAC_KEY, digestmod=hashlib.sha256)
+    mac.update(b"RESP\n")
+    mac.update(ts_str.encode("ascii"))
+    mac.update(b"\n")
+    mac.update(nonce.encode("ascii"))
+    mac.update(b"\n")
+    mac.update(body)
+    return mac.hexdigest()
+
+
+def make_signed_response(request: web.Request, body: bytes, status: int = 200) -> web.Response:
+    ts_str = request.get("auth_ts", "")
+    nonce = request.get("auth_nonce", "")
+    headers = {}
+    if ts_str and nonce and API_HMAC_KEY:
+        headers["X-Resp-Sig"] = compute_response_sig(ts_str, nonce, body)
+    return web.Response(
+        status=status,
+        body=body,
+        content_type="text/plain",
+        charset="utf-8",
+        headers=headers,
+    )
+
+
+async def verify_request_hmac(request: web.Request) -> tuple[bool, str]:
+    if not API_HMAC_KEY:
+        return False, "empty_key"
+
+    ts_str = request.headers.get("X-Auth-Ts", "").strip()
+    nonce = request.headers.get("X-Auth-Nonce", "").strip().lower()
+    sig = request.headers.get("X-Auth-Sig", "").strip().lower()
+
+    if not ts_str or not nonce or not sig:
+        return False, "missing_headers"
+    if not HEX16_RE.match(nonce) or not HEX64_RE.match(sig):
+        return False, "bad_format"
+
+    try:
+        ts_val = int(ts_str)
+    except ValueError:
+        return False, "bad_ts"
+
+    now = time.time()
+    if abs(now - ts_val) > AUTH_MAX_SKEW_SEC:
+        return False, "ts_skew"
+
+    prune_nonces(now)
+    if nonce in seen_nonces:
+        return False, "replay"
+
+    body = await request.read()
+    try:
+        expected = compute_request_sig(request.method, request.raw_path, ts_str, nonce, body)
+    except UnicodeEncodeError:
+        return False, "bad_path"
+
+    if not hmac.compare_digest(sig, expected):
+        return False, "bad_sig"
+
+    seen_nonces[nonce] = now
+    request["auth_ts"] = ts_str
+    request["auth_nonce"] = nonce
+    return True, "ok"
+
+
 # ================= HTTP СЕРВЕР ДЛЯ ESP32 =================
 def get_client_ip(request: web.Request) -> str:
     if TRUST_PROXY:
-        xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        if xff:
-            return xff
         xri = request.headers.get("X-Real-IP", "").strip()
         if xri:
             return xri
+        parts = [p.strip() for p in request.headers.get("X-Forwarded-For", "").split(",") if p.strip()]
+        if parts:
+            return parts[-1]
     return request.remote or ""
 
 
@@ -238,8 +341,8 @@ async def notify_new_esp_ip(bot: Bot, ip_str: str) -> None:
     kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
     text = (
-        f"⚠️ <b>ESP32 постучалась с нового IP:</b> <code>{ip_str}</code>\n"
-        f"Токен совпал, но адрес не входит в белый список (запрос отклонён с HTTP 403).\n"
+        f"⚠️ <b>ESP32 постучалась с нового IP:</b> <code>{html.escape(ip_str)}</code>\n"
+        f"Подпись HMAC-SHA256 совпала, но адрес не входит в белый список (запрос отклонён с HTTP 403).\n"
         f"Если провайдер сменил пул адресов — добавь IP или подсеть кнопкой ниже:"
     )
     for uid in ALLOWED_TG_USERS:
@@ -252,25 +355,31 @@ async def notify_new_esp_ip(bot: Bot, ip_str: str) -> None:
 @web.middleware
 async def security_middleware(request: web.Request, handler):
     ip = get_client_ip(request)
-    token = request.headers.get("X-Device-Token", "")
-    token_ok = bool(DEVICE_TOKEN) and hmac.compare_digest(token, DEVICE_TOKEN)
+    ip_ok = is_ip_allowed(ip)
 
-    if not is_ip_allowed(ip):
-        if token_ok:
+    # Быстрый отсев мусорных сканеров с чужих IP без чтения тела
+    if not ip_ok and "X-Auth-Sig" not in request.headers:
+        log.warning("HTTP 403 отклонён IP: %s (%s)", ip, request.path)
+        return web.Response(status=403)
+
+    auth_ok, reason = await verify_request_hmac(request)
+
+    if not ip_ok:
+        if auth_ok:
             now = time.time()
             should_alert = (ip != last_rejected_esp["ip"]) or (now - last_rejected_esp["notified_ts"] > 600)
             last_rejected_esp["ip"] = ip
             last_rejected_esp["ts"] = now
-            log.warning("HTTP 403 (валидный токен, новый IP): %s", ip)
+            log.warning("HTTP 403 (валидный HMAC, новый IP): %s", ip)
             if should_alert and "bot" in request.app:
                 last_rejected_esp["notified_ts"] = now
                 asyncio.create_task(notify_new_esp_ip(request.app["bot"], ip))
         else:
-            log.warning("HTTP 403 отклонён IP: %s (%s)", ip, request.path)
+            log.warning("HTTP 403 отклонён IP: %s (%s)", ip, reason)
         return web.Response(status=403)
 
-    if not token_ok:
-        log.warning("HTTP 401 неверный токен с IP: %s", ip)
+    if not auth_ok:
+        log.warning("HTTP 401 отклонён HMAC (%s) с IP: %s", reason, ip)
         return web.Response(status=401)
 
     return await handler(request)
@@ -278,18 +387,18 @@ async def security_middleware(request: web.Request, handler):
 
 def build_esp_config_lines(esp_cfg_ver: int, job_id: int) -> str:
     lines = [
-        f"cfg_ver={state['cfg_ver']}",
+        f"cfg_ver={app_state['cfg_ver']}",
         f"photo_job={job_id}",
     ]
-    if esp_cfg_ver != state["cfg_ver"]:
-        d = state["daily"]
+    if esp_cfg_ver != app_state["cfg_ver"]:
+        d = app_state["daily"]
         lines.extend([
-            f"utc={state['utc']}",
-            f"mode={state['mode']}",
-            f"per_day={1 if state['per_day'] else 0}",
+            f"utc={app_state['utc']}",
+            f"mode={app_state['mode']}",
+            f"per_day={1 if app_state['per_day'] else 0}",
             f"daily={1 if d['en'] else 0},{d['on']},{d['off']}",
         ])
-        for i, day in enumerate(state["days"]):
+        for i, day in enumerate(app_state["days"]):
             lines.append(f"d{i}={1 if day['en'] else 0},{day['on']},{day['off']}")
     return "\n".join(lines) + "\n"
 
@@ -302,16 +411,22 @@ async def handle_esp_poll(request: web.Request) -> web.Response:
             k, v = line.split("=", 1)
             kv[k.strip()] = v.strip()
 
+    def _safe_int(key: str) -> int:
+        try:
+            return int(kv.get(key, "0") or 0)
+        except ValueError:
+            return 0
+
     device_status["last_seen"] = time.time()
     device_status["ip"] = get_client_ip(request)
     device_status["relay"] = kv.get("relay") == "1"
-    device_status["mode"] = int(kv.get("mode", "0") or 0)
+    device_status["mode"] = _safe_int("mode")
     device_status["synced"] = kv.get("synced") == "1"
-    device_status["time"] = kv.get("time", "--:--:--")
-    device_status["wday"] = int(kv.get("wday", "0") or 0)
-    device_status["rssi"] = int(kv.get("rssi", "0") or 0)
-    device_status["heap"] = int(kv.get("heap", "0") or 0)
-    esp_cfg_ver = int(kv.get("cfg_ver", "0") or 0)
+    device_status["time"] = kv.get("time", "--:--:--")[:16]
+    device_status["wday"] = _safe_int("wday")
+    device_status["rssi"] = _safe_int("rssi")
+    device_status["heap"] = _safe_int("heap")
+    esp_cfg_ver = _safe_int("cfg_ver")
     device_status["cfg_ver"] = esp_cfg_ver
 
     job_to_dispatch = 0
@@ -321,8 +436,8 @@ async def handle_esp_poll(request: web.Request) -> web.Response:
             job_to_dispatch = jid
             break
 
-    body = build_esp_config_lines(esp_cfg_ver, job_to_dispatch)
-    return web.Response(text=body, content_type="text/plain")
+    body_bytes = build_esp_config_lines(esp_cfg_ver, job_to_dispatch).encode("utf-8")
+    return make_signed_response(request, body_bytes, status=200)
 
 
 async def finalize_and_send_photo(bot: Bot, jid: int, job: dict) -> None:
@@ -333,12 +448,12 @@ async def finalize_and_send_photo(bot: Bot, jid: int, job: dict) -> None:
             bands,
             job["w"],
             job["h"],
-            int(state["rotate"]),
-            bool(state["swap_bytes"]),
+            int(app_state["rotate"]),
+            bool(app_state["swap_bytes"]),
         )
         elapsed = time.time() - job["created"]
         caption = (
-            f"📸 Флорариум ({job['w']}×{job['h']}, поворот {state['rotate']}°)\n"
+            f"📸 Флорариум ({job['w']}×{job['h']}, поворот {app_state['rotate']}°)\n"
             f"💡 Свет: {'ВКЛ' if device_status['relay'] else 'ВЫКЛ'} | Время передачи: {elapsed:.1f} с"
         )
         await bot.send_photo(
@@ -371,6 +486,8 @@ async def handle_esp_band(request: web.Request) -> web.Response:
         return web.Response(status=404, text="unknown job")
     if not (1 <= total <= 16 and 0 <= band < total and w == 320 and h == 240 and h % total == 0):
         return web.Response(status=400, text="invalid geometry")
+    if total != job["total"]:
+        return web.Response(status=400, text="total mismatch")
 
     data = await request.read()
     expected_len = w * (h // total) * 2
@@ -379,7 +496,6 @@ async def handle_esp_band(request: web.Request) -> web.Response:
 
     job["w"] = w
     job["h"] = h
-    job["total"] = total
     job["bands"][band] = data
 
     if len(job["bands"]) == total:
@@ -387,7 +503,7 @@ async def handle_esp_band(request: web.Request) -> web.Response:
         if finished:
             asyncio.create_task(finalize_and_send_photo(request.app["bot"], jid, finished))
 
-    return web.Response(text="OK")
+    return make_signed_response(request, b"OK", status=200)
 
 
 # ================= TELEGRAM БОТ =================
@@ -410,33 +526,33 @@ def format_status_text() -> str:
         f"🔴 Оффлайн ({age} сек назад)" if age >= 0 else "🔴 Ещё не выходил на связь"
     )
     lamp_str = "🟢 ВКЛ" if device_status["relay"] else "⚫ ВЫКЛ"
-    mode_str = MODES_RU.get(state["mode"], "?")
-    ip_info = f" | IP: <code>{device_status['ip']}</code>" if device_status["ip"] else ""
+    mode_str = MODES_RU.get(app_state["mode"], "?")
+    ip_info = f" | IP: <code>{html.escape(str(device_status['ip']))}</code>" if device_status["ip"] else ""
 
-    if state["per_day"]:
+    if app_state["per_day"]:
         sched_lines = [
             f"  {DAYS_RU[i]}: {d['on']}–{d['off']}" if d["en"] else f"  {DAYS_RU[i]}: выкл"
-            for i, d in enumerate(state["days"])
+            for i, d in enumerate(app_state["days"])
         ]
         sched_txt = "По дням недели:\n" + "\n".join(sched_lines)
     else:
-        d = state["daily"]
+        d = app_state["daily"]
         sched_txt = f"Каждый день: {d['on']}–{d['off']}" if d["en"] else "Выключено"
 
     return (
         f"<b>🌿 Флорариум</b>\n"
         f"Связь: {net_str}{ip_info}\n"
         f"Свет: {lamp_str} | Режим: <b>{mode_str}</b>\n"
-        f"Часы ESP32: <code>{device_status['time']}</code> (UTC{state['utc']:+d})\n"
+        f"Часы ESP32: <code>{html.escape(str(device_status['time']))}</code> (UTC{app_state['utc']:+d})\n"
         f"Wi-Fi: {device_status['rssi']} дБм | RAM: {device_status['heap'] // 1024} КБ\n\n"
         f"<b>Расписание</b>\n{sched_txt}"
     )
 
 
 def format_whitelist_text() -> str:
-    nets = state.get("allowed_nets", [])
+    nets = app_state.get("allowed_nets", [])
     if nets:
-        nets_txt = "\n".join(f"  • <code>{n}</code>" for n in nets)
+        nets_txt = "\n".join(f"  • <code>{html.escape(n)}</code>" for n in nets)
     else:
         nets_txt = "  <i>Список пуст (все HTTP-запросы блокируются)</i>"
 
@@ -445,14 +561,14 @@ def format_whitelist_text() -> str:
         age = int(time.time() - last_rejected_esp["ts"])
         rej_txt = (
             f"\n\n⚠️ <b>Последний отклонённый запрос ESP32:</b>\n"
-            f"IP: <code>{last_rejected_esp['ip']}</code> ({age} сек назад)"
+            f"IP: <code>{html.escape(last_rejected_esp['ip'])}</code> ({age} сек назад)"
         )
 
     return f"<b>🛡 Белый список IP для ESP32</b>\n{nets_txt}{rej_txt}"
 
 
 def kb_main() -> InlineKeyboardMarkup:
-    m = state["mode"]
+    m = app_state["mode"]
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="📸 Сделать фото", callback_data="photo"),
@@ -471,7 +587,7 @@ def kb_main() -> InlineKeyboardMarkup:
 
 
 def kb_schedule() -> InlineKeyboardMarkup:
-    pd = state["per_day"]
+    pd = app_state["per_day"]
     rows = [[
         InlineKeyboardButton(
             text=f"Режим: {'По дням недели' if pd else 'Общий на все дни'} (переключить)",
@@ -479,14 +595,14 @@ def kb_schedule() -> InlineKeyboardMarkup:
         )
     ]]
     if not pd:
-        d = state["daily"]
+        d = app_state["daily"]
         lbl = f"{d['on']}–{d['off']}" if d["en"] else "выкл"
         rows.append([
             InlineKeyboardButton(text=f"✏️ Изменить ({lbl})", callback_data="sched:edit:daily")
         ])
     else:
         row = []
-        for i, d in enumerate(state["days"]):
+        for i, d in enumerate(app_state["days"]):
             lbl = f"{DAYS_RU[i]} {d['on']}-{d['off']}" if d["en"] else f"{DAYS_RU[i]} выкл"
             row.append(InlineKeyboardButton(text=lbl, callback_data=f"sched:edit:{i}"))
             if len(row) == 2:
@@ -502,21 +618,21 @@ def kb_settings() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="UTC -1", callback_data="set:utc:-1"),
-            InlineKeyboardButton(text=f"UTC{state['utc']:+d}", callback_data="noop"),
+            InlineKeyboardButton(text=f"UTC{app_state['utc']:+d}", callback_data="noop"),
             InlineKeyboardButton(text="UTC +1", callback_data="set:utc:1"),
         ],
         [
-            InlineKeyboardButton(text=f"Поворот фото: {state['rotate']}° (сменить)", callback_data="set:rot"),
+            InlineKeyboardButton(text=f"Поворот фото: {app_state['rotate']}° (сменить)", callback_data="set:rot"),
         ],
         [
             InlineKeyboardButton(
-                text=f"Поменять байты цвета R/B: {'ВКЛ' if state['swap_bytes'] else 'ВЫКЛ'}",
+                text=f"Поменять байты цвета R/B: {'ВКЛ' if app_state['swap_bytes'] else 'ВЫКЛ'}",
                 callback_data="set:swap",
             ),
         ],
         [
             InlineKeyboardButton(
-                text=f"🛡 Белый список IP ({len(state.get('allowed_nets', []))})",
+                text=f"🛡 Белый список IP ({len(app_state.get('allowed_nets', []))})",
                 callback_data="wl",
             ),
         ],
@@ -538,7 +654,7 @@ def kb_whitelist() -> InlineKeyboardMarkup:
         if quick:
             rows.append(quick)
 
-    for idx, net in enumerate(state.get("allowed_nets", [])):
+    for idx, net in enumerate(app_state.get("allowed_nets", [])):
         rows.append([InlineKeyboardButton(text=f"🗑 Удалить {net}", callback_data=f"wl:del:{idx}")])
 
     rows.append([InlineKeyboardButton(text="➕ Ввести IP / подсеть вручную", callback_data="wl:manual")])
@@ -554,10 +670,10 @@ async def safe_edit(cb: CallbackQuery, text: str, markup: InlineKeyboardMarkup) 
 
 
 @router.message(CommandStart())
-async def cmd_start(msg: Message, state_fsm: FSMContext) -> None:
+async def cmd_start(msg: Message, state: FSMContext) -> None:
     if not is_allowed_user(msg.from_user.id):
         return
-    await state_fsm.clear()
+    await state.clear()
     await msg.answer(format_status_text(), reply_markup=kb_main(), parse_mode="HTML")
 
 
@@ -567,10 +683,10 @@ async def cb_noop(cb: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "home")
-async def cb_home(cb: CallbackQuery, state_fsm: FSMContext) -> None:
+async def cb_home(cb: CallbackQuery, state: FSMContext) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
-    await state_fsm.clear()
+    await state.clear()
     await safe_edit(cb, format_status_text(), kb_main())
     await cb.answer()
 
@@ -581,7 +697,7 @@ async def cb_mode(cb: CallbackQuery) -> None:
         return
     m = int(cb.data.split(":")[1])
     if m in (0, 1, 2):
-        state["mode"] = m
+        app_state["mode"] = m
         bump_config()
     await safe_edit(cb, format_status_text(), kb_main())
     await cb.answer(f"Режим: {MODES_RU[m]} (применится за ~5 сек)")
@@ -618,10 +734,10 @@ async def cb_photo(cb: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "sched")
-async def cb_sched(cb: CallbackQuery, state_fsm: FSMContext) -> None:
+async def cb_sched(cb: CallbackQuery, state: FSMContext) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
-    await state_fsm.clear()
+    await state.clear()
     await safe_edit(cb, "<b>🗓 Настройка расписания света</b>", kb_schedule())
     await cb.answer()
 
@@ -630,19 +746,19 @@ async def cb_sched(cb: CallbackQuery, state_fsm: FSMContext) -> None:
 async def cb_toggle_pd(cb: CallbackQuery) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
-    state["per_day"] = not state["per_day"]
+    app_state["per_day"] = not app_state["per_day"]
     bump_config()
     await safe_edit(cb, "<b>🗓 Настройка расписания света</b>", kb_schedule())
     await cb.answer("Режим расписания обновлён")
 
 
 @router.callback_query(F.data.startswith("sched:edit:"))
-async def cb_edit_sched(cb: CallbackQuery, state_fsm: FSMContext) -> None:
+async def cb_edit_sched(cb: CallbackQuery, state: FSMContext) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
     target = cb.data.split(":")[2]
-    await state_fsm.set_state(BotFSM.waiting_interval)
-    await state_fsm.update_data(target=target)
+    await state.set_state(BotFSM.waiting_interval)
+    await state.update_data(target=target)
 
     title = "общий график" if target == "daily" else f"день <b>{DAYS_RU[int(target)]}</b>"
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -665,21 +781,21 @@ async def cb_edit_sched(cb: CallbackQuery, state_fsm: FSMContext) -> None:
 
 def apply_schedule_target(target: str, on_str: Optional[str], off_str: Optional[str], enabled: bool) -> None:
     if target == "daily":
-        state["daily"]["en"] = enabled
+        app_state["daily"]["en"] = enabled
         if on_str and off_str:
-            state["daily"]["on"] = on_str
-            state["daily"]["off"] = off_str
+            app_state["daily"]["on"] = on_str
+            app_state["daily"]["off"] = off_str
     else:
         idx = int(target)
-        state["days"][idx]["en"] = enabled
+        app_state["days"][idx]["en"] = enabled
         if on_str and off_str:
-            state["days"][idx]["on"] = on_str
-            state["days"][idx]["off"] = off_str
+            app_state["days"][idx]["on"] = on_str
+            app_state["days"][idx]["off"] = off_str
     bump_config()
 
 
 @router.callback_query(F.data.startswith("sched:set:"))
-async def cb_preset_sched(cb: CallbackQuery, state_fsm: FSMContext) -> None:
+async def cb_preset_sched(cb: CallbackQuery, state: FSMContext) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
     _, _, target, val = cb.data.split(":", 3)
@@ -688,16 +804,16 @@ async def cb_preset_sched(cb: CallbackQuery, state_fsm: FSMContext) -> None:
     else:
         on_s, off_s = val.split("-")
         apply_schedule_target(target, on_s, off_s, True)
-    await state_fsm.clear()
+    await state.clear()
     await safe_edit(cb, "<b>🗓 Расписание сохранено</b>", kb_schedule())
     await cb.answer("Сохранено")
 
 
 @router.message(BotFSM.waiting_interval)
-async def msg_interval(msg: Message, state_fsm: FSMContext) -> None:
+async def msg_interval(msg: Message, state: FSMContext) -> None:
     if not is_allowed_user(msg.from_user.id):
         return
-    data = await state_fsm.get_data()
+    data = await state.get_data()
     target = data.get("target", "daily")
     txt = (msg.text or "").strip().lower()
 
@@ -714,15 +830,15 @@ async def msg_interval(msg: Message, state_fsm: FSMContext) -> None:
             return
         apply_schedule_target(target, f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}", True)
 
-    await state_fsm.clear()
+    await state.clear()
     await msg.answer("<b>🗓 Расписание сохранено</b>", reply_markup=kb_schedule(), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "settings")
-async def cb_settings(cb: CallbackQuery, state_fsm: FSMContext) -> None:
+async def cb_settings(cb: CallbackQuery, state: FSMContext) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
-    await state_fsm.clear()
+    await state.clear()
     await safe_edit(cb, "<b>⚙️ Настройки контроллера и камеры</b>", kb_settings())
     await cb.answer()
 
@@ -734,13 +850,13 @@ async def cb_set_param(cb: CallbackQuery) -> None:
     parts = cb.data.split(":")
     if parts[1] == "utc":
         delta = int(parts[2])
-        state["utc"] = max(-12, min(14, int(state["utc"]) + delta))
+        app_state["utc"] = max(-12, min(14, int(app_state["utc"]) + delta))
         bump_config()
     elif parts[1] == "rot":
-        state["rotate"] = (int(state["rotate"]) + 90) % 360
+        app_state["rotate"] = (int(app_state["rotate"]) + 90) % 360
         save_state()
     elif parts[1] == "swap":
-        state["swap_bytes"] = not bool(state["swap_bytes"])
+        app_state["swap_bytes"] = not bool(app_state["swap_bytes"])
         save_state()
     await safe_edit(cb, "<b>⚙️ Настройки контроллера и камеры</b>", kb_settings())
     await cb.answer("Сохранено")
@@ -751,7 +867,7 @@ def add_cidr_to_whitelist(raw: str) -> Optional[str]:
     norm = normalize_cidr(raw)
     if not norm:
         return None
-    nets = state.setdefault("allowed_nets", [])
+    nets = app_state.setdefault("allowed_nets", [])
     if norm not in nets:
         nets.append(norm)
         refresh_allowed_nets()
@@ -762,10 +878,10 @@ def add_cidr_to_whitelist(raw: str) -> Optional[str]:
 
 
 @router.callback_query(F.data == "wl")
-async def cb_whitelist(cb: CallbackQuery, state_fsm: FSMContext) -> None:
+async def cb_whitelist(cb: CallbackQuery, state: FSMContext) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
-    await state_fsm.clear()
+    await state.clear()
     await safe_edit(cb, format_whitelist_text(), kb_whitelist())
     await cb.answer()
 
@@ -788,7 +904,7 @@ async def cb_wl_del(cb: CallbackQuery) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
     idx = int(cb.data.split(":")[2])
-    nets = state.get("allowed_nets", [])
+    nets = app_state.get("allowed_nets", [])
     if 0 <= idx < len(nets):
         removed = nets.pop(idx)
         refresh_allowed_nets()
@@ -800,10 +916,10 @@ async def cb_wl_del(cb: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "wl:manual")
-async def cb_wl_manual(cb: CallbackQuery, state_fsm: FSMContext) -> None:
+async def cb_wl_manual(cb: CallbackQuery, state: FSMContext) -> None:
     if not is_allowed_user(cb.from_user.id):
         return
-    await state_fsm.set_state(BotFSM.waiting_cidr)
+    await state.set_state(BotFSM.waiting_cidr)
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⬅️ Отмена", callback_data="wl")]
     ])
@@ -818,7 +934,7 @@ async def cb_wl_manual(cb: CallbackQuery, state_fsm: FSMContext) -> None:
 
 
 @router.message(BotFSM.waiting_cidr)
-async def msg_cidr(msg: Message, state_fsm: FSMContext) -> None:
+async def msg_cidr(msg: Message, state: FSMContext) -> None:
     if not is_allowed_user(msg.from_user.id):
         return
     added = add_cidr_to_whitelist(msg.text or "")
@@ -828,7 +944,7 @@ async def msg_cidr(msg: Message, state_fsm: FSMContext) -> None:
             parse_mode="HTML",
         )
         return
-    await state_fsm.clear()
+    await state.clear()
     await msg.answer(format_whitelist_text(), reply_markup=kb_whitelist(), parse_mode="HTML")
 
 
@@ -866,7 +982,7 @@ async def main() -> None:
     await runner.setup()
     site = web.TCPSite(runner, HTTP_HOST, HTTP_PORT)
     await site.start()
-    log.info("HTTP API запущен на %s:%d | Белый список: %s", HTTP_HOST, HTTP_PORT, state.get("allowed_nets"))
+    log.info("HTTP API (HMAC-SHA256) запущен на %s:%d | Белый список: %s", HTTP_HOST, HTTP_PORT, app_state.get("allowed_nets"))
 
     cleaner = asyncio.create_task(cleanup_stale_jobs(bot))
     try:
